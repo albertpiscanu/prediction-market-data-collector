@@ -12,7 +12,7 @@ For each event, the tool:
 
 1. **Fetches the event and its markets** from the Gamma API.
 2. **Extracts a short label** for each outcome from the market question (`"Will ... post 240-259 tweets ...?"` → `240-259`).
-3. **Downloads the price history** of each outcome from the CLOB API, at the chosen interval (hourly by default), from the market's start until 4 hours after its end.
+3. **Downloads the price history** of each outcome from the Data API (`/v2/prices-history`, following all result pages), from the market's start until 4 hours after its end, and resamples it to the chosen interval (hourly by default).
 4. **Builds one table**: a row per timestamp, a column per outcome, sorted from the lowest range to the highest.
 5. **Checks data quality**: the outcome prices are probabilities, so each row should sum to about 1. A `price_sum` column is added, and the tool warns if the median drifts far from 1.
 6. **Saves** the result as Excel or CSV, one file per event.
@@ -52,6 +52,8 @@ The slug is the last part of the event's URL on polymarket.com. Files are saved 
 ## Technical notes
 
 - **Reliability:** HTTP requests use timeouts and automatic retries with backoff on rate limits (429) and server errors (5xx). If one event fails, the error is logged and the others still run.
+- **Older markets:** Polymarket keeps fine-grained price history only for a limited time. When it is gone, the tool falls back to the 3-hour series, which is kept permanently, and logs it.
+- **API changes:** the tool originally used the CLOB `/prices-history` endpoint. When that started returning `410 Gone`, I moved it to the newer Data API.
 - **Time zones:** all timestamps are converted to UTC.
 - **Outcomes with no trades** are skipped and logged, so one empty market doesn't break the table.
 

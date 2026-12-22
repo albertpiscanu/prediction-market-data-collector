@@ -25,7 +25,10 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 GAMMA_API = "https://gamma-api.polymarket.com"
-CLOB_API = "https://clob.polymarket.com"
+DATA_API = "https://data-api.polymarket.com"
+
+# Grain used when finer data is no longer kept for an older market.
+FALLBACK_BUCKET_SECONDS = 3 * 3600
 
 # Keep collecting for 4 hours after the official end date, while the
 # market is still trading and settling.
@@ -64,19 +67,36 @@ def get_event(session: requests.Session, slug: str) -> dict:
     return events[0]
 
 
+def _fetch_pages(session: requests.Session, params: dict) -> list[dict]:
+    """All pages of /v2/prices-history for the given parameters."""
+    points, cursor = [], None
+    while True:
+        page_params = dict(params, cursor=cursor) if cursor else params
+        response = session.get(f"{DATA_API}/v2/prices-history", params=page_params, timeout=30)
+        response.raise_for_status()
+        body = response.json()
+        points.extend(body.get("data", []))
+        cursor = (body.get("pagination") or {}).get("next_cursor")
+        if not cursor:
+            return points
+
+
 def get_price_history(session: requests.Session, token_id: str,
-                      start_ts: int, end_ts: int, fidelity: int) -> list[dict]:
-    """Price history for one outcome token, as a list of {'t': unix, 'p': price}."""
-    params = {
-        "market": token_id,
-        "startTs": start_ts,
-        "endTs": end_ts,
-        "interval": "1w",
-        "fidelity": fidelity,  # minutes between data points
-    }
-    response = session.get(f"{CLOB_API}/prices-history", params=params, timeout=30)
-    response.raise_for_status()
-    return response.json().get("history", [])
+                      start_ts: int, end_ts: int) -> list[dict]:
+    """
+    Price history for one outcome token, as a list of {'timestamp', 'price', ...}.
+
+    The server picks the finest grain it still keeps for this window. Fine grains
+    are only kept for a few weeks or months, so for older markets this falls back
+    to the 3-hour series, which is kept permanently.
+    """
+    params = {"token_id": token_id, "start": start_ts, "end": end_ts}
+    points = _fetch_pages(session, params)
+    if not points:
+        points = _fetch_pages(session, dict(params, bucket_seconds=FALLBACK_BUCKET_SECONDS))
+        if points:
+            log.info("Token %s...: only 3-hour data is still available", token_id[:12])
+    return points
 
 
 # ----------------------------------------------------------------------------
@@ -106,6 +126,14 @@ def outcome_label(question: str) -> str | None:
     return None
 
 
+def yes_token_id(market: dict) -> str:
+    """Id of the market's 'Yes' outcome token (older and newer market formats)."""
+    ids = market.get("clobTokenIds") or market.get("positionIds")
+    if isinstance(ids, str):
+        ids = json.loads(ids)
+    return str(ids[0])
+
+
 def outcome_sort_key(label: str) -> int:
     """Order outcomes from lowest to highest: '<20', '20-39', ..., '500+'."""
     if label.startswith("<"):
@@ -130,21 +158,24 @@ def collect_event(session: requests.Session, slug: str, fidelity: int) -> pd.Dat
             log.info("Skipping market with no range in its question: %s", market["question"])
             continue
 
-        yes_token = json.loads(market["clobTokenIds"])[0]
+        yes_token = yes_token_id(market)
         start_ts = parse_timestamp(market["startDate"])
         end_ts = parse_timestamp(market["endDate"]) + END_BUFFER_SECONDS
 
-        history = get_price_history(session, yes_token, start_ts, end_ts, fidelity)
+        history = get_price_history(session, yes_token, start_ts, end_ts)
         if not history:
             log.info("Skipping %s: no trades", label)
             continue
 
-        for point in history:
-            rows.append({
-                "time": datetime.fromtimestamp(point["t"], timezone.utc).replace(tzinfo=None),
-                "outcome": label,
-                "price": point["p"],
-            })
+        # Resample to one price per period: the last price seen in each period.
+        series = pd.Series(
+            [point["price"] for point in history],
+            index=pd.to_datetime([point["timestamp"] for point in history], unit="s"),
+        ).sort_index()
+        series = series.resample(f"{fidelity}min").last().dropna()
+
+        rows.extend({"time": time, "outcome": label, "price": price}
+                    for time, price in series.items())
 
     if not rows:
         raise ValueError(f"No price data found for event '{slug}'")
@@ -184,7 +215,7 @@ def save(wide: pd.DataFrame, path: Path, file_format: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Collect price history for Polymarket events.")
     parser.add_argument("slugs", nargs="+", help="event slug(s), as in the Polymarket event URL")
-    parser.add_argument("--fidelity", type=int, default=60, help="minutes between points (default 60)")
+    parser.add_argument("--fidelity", type=int, default=60, help="minutes between points in the output (default 60)")
     parser.add_argument("--output-dir", default="output", help="folder for the output files")
     parser.add_argument("--format", choices=["xlsx", "csv"], default="xlsx", dest="file_format")
     args = parser.parse_args()
